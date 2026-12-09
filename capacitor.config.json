@@ -1,0 +1,10 @@
+{
+  "appId": "com.yassen.orbitalchaos",
+  "appName": "Орбитален хаос",
+  "webDir": "www",
+  "ios": {
+    "backgroundColor": "#090b19",
+    "contentInset": "automatic",
+    "preferredContentMode": "mobile"
+  }
+}
