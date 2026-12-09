@@ -1,0 +1,120 @@
+name: iOS build
+
+# При push: само проверка, че приложението се компилира (симулатор, без подпис, без секрети).
+# При ръчно пускане (Run workflow): архив, подписване и качване в TestFlight.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Create the iOS project and icons
+        run: |
+          if [ ! -d ios ]; then npx cap add ios; fi
+          npx capacitor-assets generate --ios
+          npx cap sync ios
+
+      - name: Remove transparency from app icons
+        run: |
+          for f in ios/App/App/Assets.xcassets/AppIcon.appiconset/*.png; do
+            [ -e "$f" ] || continue
+            sips -s format jpeg -s formatOptions best "$f" --out "$RUNNER_TEMP/icon.jpg" > /dev/null
+            sips -s format png "$RUNNER_TEMP/icon.jpg" --out "$f" > /dev/null
+          done
+
+      - name: Set export compliance flag
+        run: |
+          PLIST=ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$PLIST" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Set :ITSAppUsesNonExemptEncryption false" "$PLIST"
+
+      # ---------- push: проверка на компилацията ----------
+      - name: Build for iOS Simulator (no signing)
+        if: github.event_name == 'push'
+        run: |
+          if [ -d ios/App/App.xcworkspace ]; then
+            CONTAINER="-workspace ios/App/App.xcworkspace"
+          else
+            CONTAINER="-project ios/App/App.xcodeproj"
+          fi
+          xcodebuild build $CONTAINER \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/derived" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload simulator build
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orbital-Chaos-iOS-Simulator
+          path: ${{ runner.temp }}/derived/Build/Products/Debug-iphonesimulator/App.app
+
+      # ---------- ръчно пускане: TestFlight ----------
+      - name: Install App Store Connect API key
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf '%s' "$ASC_KEY_P8" > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+
+      - name: Archive
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ -d ios/App/App.xcworkspace ]; then
+            CONTAINER="-workspace ios/App/App.xcworkspace"
+          else
+            CONTAINER="-project ios/App/App.xcodeproj"
+          fi
+          xcodebuild archive $CONTAINER \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}"
+
+      - name: Export and upload to TestFlight
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          sed -i '' "s/TEAM_ID_PLACEHOLDER/${TEAM_ID}/" ExportOptions.plist
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID"
